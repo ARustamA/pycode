@@ -14,6 +14,11 @@ def recolor_image_lab(
     target_bgr: Tuple[int, int, int],
     mask: Optional[np.ndarray] = None,
     strength_multiplier: float = 1.0,
+    blur_kernel: int = 9,
+    morph_iterations: int = 1,
+    use_adaptive_strength: bool = False,
+    edge_softness: float = 0.5,
+    center_focus: bool = True,
 ) -> np.ndarray:
     """
     Перекрашивает изображение с использованием LAB color blending.
@@ -23,6 +28,11 @@ def recolor_image_lab(
         target_bgr: Целевой цвет в формате BGR
         mask: Маска области для перекраски (если None, создается автоматически)
         strength_multiplier: Множитель силы перекраски
+        blur_kernel: Размер ядра GaussianBlur для маски (1-21)
+        morph_iterations: Количество итераций морфологической обработки (0-3)
+        use_adaptive_strength: Использовать адаптивную силу для плавных переходов
+        edge_softness: Мягкость краёв для адаптивной силы (0.0-1.0)
+        center_focus: Усиливать центр объекта для адаптивной силы
 
     Returns:
         Перекрашенное изображение с сохранением альфа-канала
@@ -39,7 +49,7 @@ def recolor_image_lab(
 
     # Создаем маску если не предоставлена
     if mask is None:
-        mask = create_cloth_mask(bgr)
+        mask = create_cloth_mask(bgr, blur_kernel=blur_kernel, morph_iterations=morph_iterations)
 
     # Конвертируем в LAB
     lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
@@ -64,9 +74,16 @@ def recolor_image_lab(
     color_strength_norm = color_strength / np.max(color_strength + 1e-5)
 
     # Финальный коэффициент blending
-    blend_strength = (
-        mask * shadow_weight * (0.6 + 0.4 * color_strength_norm) * strength_multiplier
-    )
+    if use_adaptive_strength:
+        # Адаптивная сила с плавными переходами
+        adaptive_map = apply_adaptive_strength(
+            mask, strength_multiplier, edge_softness, center_focus
+        )
+        blend_strength = adaptive_map * shadow_weight * (0.6 + 0.4 * color_strength_norm)
+    else:
+        blend_strength = (
+            mask * shadow_weight * (0.6 + 0.4 * color_strength_norm) * strength_multiplier
+        )
 
     # LAB color blending
     A_new = A + (A_t - A_neutral) * blend_strength
@@ -93,6 +110,13 @@ def recolor_image_lab_auto(
     target_bgr: Tuple[int, int, int],
     strength_multiplier: float = 1.0,
     hue_tolerance: int = 15,
+    blur_kernel: int = 9,
+    morph_iterations: int = 1,
+    use_kmeans: bool = False,
+    kmeans_clusters: int = 3,
+    use_adaptive_strength: bool = False,
+    edge_softness: float = 0.5,
+    center_focus: bool = True,
 ) -> np.ndarray:
     """
     Перекрашивает изображение с автоматическим определением маски по доминирующему цвету.
@@ -102,6 +126,13 @@ def recolor_image_lab_auto(
         target_bgr: Целевой цвет в формате BGR
         strength_multiplier: Множитель силы перекраски
         hue_tolerance: Допуск по оттенку для автоматической маски (градусы)
+        blur_kernel: Размер ядра GaussianBlur для маски (1-21)
+        morph_iterations: Количество итераций морфологической обработки (0-3)
+        use_kmeans: Использовать K-Means для кластеризации цветов
+        kmeans_clusters: Количество кластеров для K-Means
+        use_adaptive_strength: Использовать адаптивную силу для плавных переходов
+        edge_softness: Мягкость краёв для адаптивной силы (0.0-1.0)
+        center_focus: Усиливать центр объекта для адаптивной силы
 
     Returns:
         Перекрашенное изображение с сохранением альфа-канала
@@ -117,10 +148,26 @@ def recolor_image_lab_auto(
         alpha = None
 
     # Автоматическая маска
-    mask = create_auto_mask(bgr, alpha, hue_tolerance)
+    mask = create_auto_mask(
+        bgr,
+        alpha,
+        hue_tolerance,
+        blur_kernel,
+        morph_iterations,
+        use_kmeans,
+        kmeans_clusters,
+    )
 
-    # Дальнейшая обработка идентична recolor_image_lab
-    return recolor_image_lab(image, target_bgr, mask, strength_multiplier)
+    # Перекрашиваем с адаптивной силой
+    return recolor_image_lab(
+        image,
+        target_bgr,
+        mask,
+        strength_multiplier,
+        use_adaptive_strength=use_adaptive_strength,
+        edge_softness=edge_softness,
+        center_focus=center_focus,
+    )
 
 
 def process_multiple_images(
@@ -157,3 +204,47 @@ def process_multiple_images(
             results.append((filename, recolored))
 
     return results
+
+
+def apply_adaptive_strength(
+    mask: np.ndarray,
+    base_strength: float = 1.0,
+    edge_softness: float = 0.5,
+    center_focus: bool = True,
+) -> np.ndarray:
+    """
+    Создаёт адаптивную карту силы перекраски с плавными переходами.
+
+    Args:
+        mask: Базовая маска (float32, 0.0-1.0)
+        base_strength: Базовая сила перекраски
+        edge_softness: Мягкость краёв (0.0-1.0, больше = мягче)
+        center_focus: Если True, усиливает центр объекта
+
+    Returns:
+        Адаптивная карта силы (float32)
+    """
+    strength_map = np.ones_like(mask) * base_strength
+
+    if edge_softness > 0:
+        # Размытие маски для плавных краёв
+        blurred_mask = cv2.GaussianBlur(mask, (15, 15), 0)
+        # Градиент от центра к краям
+        edge_factor = 1.0 - (edge_softness * (1.0 - blurred_mask))
+        strength_map = strength_map * edge_factor
+
+    if center_focus:
+        # Усиливаем центр (виньетка наоборот)
+        h, w = mask.shape
+        cy, cx = h // 2, w // 2
+        
+        # Расстояние от центра (0.0 в центре, 1.0 по краям)
+        y, x = np.ogrid[:h, :w]
+        dist = np.sqrt(((x - cx) / (w / 2)) ** 2 + ((y - cy) / (h / 2)) ** 2)
+        dist = np.clip(dist, 0, 1)
+        
+        # Центральный коэффициент (1.0 в центре, 0.7 по краям)
+        center_factor = 1.0 - 0.3 * dist
+        strength_map = strength_map * center_factor
+
+    return strength_map * mask

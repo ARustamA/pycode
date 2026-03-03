@@ -16,6 +16,10 @@ from .utils import (
     create_auto_mask,
     load_image,
     bgr_to_rgb,
+    remove_background_hsv,
+    remove_background_grabcut,
+    remove_background_by_corners,
+    remove_background_rembg,
 )
 
 
@@ -25,6 +29,13 @@ def create_sidebar() -> Tuple[
     str,
     Tuple[int, int, int],
     Tuple[int, int, int],
+    int,
+    int,
+    bool,
+    int,
+    bool,
+    float,
+    bool,
 ]:
     """
     Создает боковую панель с настройками.
@@ -35,6 +46,13 @@ def create_sidebar() -> Tuple[
         mask_mode: Режим маски ('auto' или 'manual')
         hsv_lower: Нижняя граница HSV (для ручного режима)
         hsv_upper: Верхняя граница HSV (для ручного режима)
+        blur_kernel: Размер ядра GaussianBlur
+        morph_iterations: Количество итераций морфологии
+        use_kmeans: Использовать K-Means для авто-маски
+        kmeans_clusters: Количество кластеров K-Means
+        use_adaptive_strength: Адаптивная сила перекраски
+        edge_softness: Мягкость краёв
+        center_focus: Усиливать центр объекта
     """
     with st.sidebar:
         st.header("Настройки")
@@ -45,6 +63,96 @@ def create_sidebar() -> Tuple[
             "Способ определения области перекраски",
             ["Автоматический", "Ручной (HSV)"],
             index=0,
+        )
+
+        # Настройки маски
+        st.subheader("Настройки маски")
+        
+        blur_kernel = st.slider(
+            "Размытие маски (Blur Kernel)",
+            min_value=1,
+            max_value=21,
+            value=9,
+            step=2,
+            help="Размер ядра GaussianBlur для мягких границ маски"
+        )
+        
+        morph_iterations = st.slider(
+            "Морфология (итерации)",
+            min_value=0,
+            max_value=3,
+            value=1,
+            step=1,
+            help="Количество итераций морфологической обработки (dilate/erode)"
+        )
+
+        # Настройки для автоматического режима
+        if mask_mode == "Автоматический":
+            st.subheader("Авто-маска")
+            
+            use_kmeans = st.checkbox(
+                "K-Means кластеризация",
+                value=False,
+                help="Использовать K-Means для определения доминирующего цвета"
+            )
+            
+            if use_kmeans:
+                kmeans_clusters = st.slider(
+                    "Количество кластеров",
+                    min_value=2,
+                    max_value=8,
+                    value=3,
+                    step=1
+                )
+            else:
+                kmeans_clusters = 3
+            
+            hue_tolerance = st.slider(
+                "Допуск оттенка (градусы)",
+                min_value=5,
+                max_value=45,
+                value=15,
+                step=5
+            )
+            # Сохраняем hue_tolerance для передачи в функции
+            st.session_state["hue_tolerance"] = hue_tolerance
+        else:
+            kmeans_clusters = 3
+            use_kmeans = False
+            st.session_state["hue_tolerance"] = 15
+
+        # Адаптивная сила
+        st.subheader("Адаптивная сила")
+        use_adaptive_strength = st.checkbox(
+            "Использовать адаптивную силу",
+            value=False,
+            help="Плавные переходы силы перекраски от центра к краям"
+        )
+        
+        if use_adaptive_strength:
+            edge_softness = st.slider(
+                "Мягкость краёв",
+                min_value=0.0,
+                max_value=1.0,
+                value=0.5,
+                step=0.1
+            )
+            center_focus = st.checkbox(
+                "Усиливать центр",
+                value=True,
+                help="Усиливать перекраску в центре объекта"
+            )
+        else:
+            edge_softness = 0.5
+            center_focus = True
+
+        # Базовая сила перекраски
+        strength = st.slider(
+            "Сила перекраски",
+            min_value=0.1,
+            max_value=2.0,
+            value=1.0,
+            step=0.1
         )
 
         # Выбор цвета
@@ -182,10 +290,7 @@ def create_sidebar() -> Tuple[
         else:
             st.warning("Не выбрано ни одного цвета")
 
-        # Настройки маски
-        st.subheader("Настройки маски")
-        strength = st.slider("Сила перекраски", 0.1, 2.0, 1.0, 0.1)
-
+        # HSV диапазон для ручного режима
         hsv_lower = (85, 20, 20)
         hsv_upper = (140, 255, 255)
 
@@ -204,10 +309,37 @@ def create_sidebar() -> Tuple[
             hsv_lower = (h_low, s_low, v_low)
             hsv_upper = (h_high, s_high, v_high)
 
-        return colors, strength, mask_mode, hsv_lower, hsv_upper
+        return (
+            colors,
+            strength,
+            mask_mode,
+            hsv_lower,
+            hsv_upper,
+            blur_kernel,
+            morph_iterations,
+            use_kmeans,
+            kmeans_clusters,
+            use_adaptive_strength,
+            edge_softness,
+            center_focus,
+        )
 
 
-def preview_section(uploaded_files, colors, strength, mask_mode, hsv_lower, hsv_upper):
+def preview_section(
+    uploaded_files,
+    colors,
+    strength,
+    mask_mode,
+    hsv_lower,
+    hsv_upper,
+    blur_kernel,
+    morph_iterations,
+    use_kmeans,
+    kmeans_clusters,
+    use_adaptive_strength,
+    edge_softness,
+    center_focus,
+):
     """Секция предпросмотра с маской и перекрашенными версиями."""
     st.subheader("Предпросмотр перекраски")
 
@@ -219,12 +351,22 @@ def preview_section(uploaded_files, colors, strength, mask_mode, hsv_lower, hsv_
 
         # Показываем маску
         bgr = img[:, :, :3] if img.shape[2] == 4 else img
+        hue_tolerance = st.session_state.get("hue_tolerance", 15)
+        
         if mask_mode == "Автоматический":
             alpha = img[:, :, 3] if img.shape[2] == 4 else None
-            mask = create_auto_mask(bgr, alpha)
+            mask = create_auto_mask(
+                bgr,
+                alpha,
+                hue_tolerance,
+                blur_kernel,
+                morph_iterations,
+                use_kmeans,
+                kmeans_clusters,
+            )
             mask_caption = "Автоматическая маска"
         else:
-            mask = create_cloth_mask(bgr, hsv_lower, hsv_upper)
+            mask = create_cloth_mask(bgr, hsv_lower, hsv_upper, blur_kernel, morph_iterations)
             mask_caption = "Маска ткани (ручная)"
 
         st.image(mask, caption=mask_caption, use_column_width=True, clamp=True)
@@ -235,15 +377,51 @@ def preview_section(uploaded_files, colors, strength, mask_mode, hsv_lower, hsv_
             if idx < len(cols):
                 with cols[idx]:
                     if mask_mode == "Автоматический":
-                        recolored = recolor_image_lab_auto(img, color, strength)
+                        recolored = recolor_image_lab_auto(
+                            img,
+                            color,
+                            strength,
+                            hue_tolerance,
+                            blur_kernel,
+                            morph_iterations,
+                            use_kmeans,
+                            kmeans_clusters,
+                            use_adaptive_strength,
+                            edge_softness,
+                            center_focus,
+                        )
                     else:
-                        recolored = recolor_image_lab(img, color, mask, strength)
+                        recolored = recolor_image_lab(
+                            img,
+                            color,
+                            mask,
+                            strength,
+                            blur_kernel,
+                            morph_iterations,
+                            use_adaptive_strength,
+                            edge_softness,
+                            center_focus,
+                        )
 
                     recolored_rgb = bgr_to_rgb(recolored)
                     st.image(recolored_rgb, caption=f"Цвет {idx+1}", use_column_width=True)
 
 
-def results_section(uploaded_files, colors, mask_mode, hsv_lower, hsv_upper):
+def results_section(
+    uploaded_files,
+    colors,
+    strength,
+    mask_mode,
+    hsv_lower,
+    hsv_upper,
+    blur_kernel,
+    morph_iterations,
+    use_kmeans,
+    kmeans_clusters,
+    use_adaptive_strength,
+    edge_softness,
+    center_focus,
+):
     """Секция пакетной обработки и скачивания результатов."""
     st.subheader("Обработка всех изображений")
 
@@ -257,14 +435,38 @@ def results_section(uploaded_files, colors, mask_mode, hsv_lower, hsv_upper):
 
             # Обрабатываем
             results = []
+            hue_tolerance = st.session_state.get("hue_tolerance", 15)
+            
             for i, img in enumerate(images):
                 for j, color in enumerate(colors):
                     if mask_mode == "Автоматический":
-                        recolored = recolor_image_lab_auto(img, color)
+                        recolored = recolor_image_lab_auto(
+                            img,
+                            color,
+                            strength,
+                            hue_tolerance,
+                            blur_kernel,
+                            morph_iterations,
+                            use_kmeans,
+                            kmeans_clusters,
+                            use_adaptive_strength,
+                            edge_softness,
+                            center_focus,
+                        )
                     else:
                         bgr = img[:, :, :3] if img.shape[2] == 4 else img
-                        mask = create_cloth_mask(bgr, hsv_lower, hsv_upper)
-                        recolored = recolor_image_lab(img, color, mask)
+                        mask = create_cloth_mask(bgr, hsv_lower, hsv_upper, blur_kernel, morph_iterations)
+                        recolored = recolor_image_lab(
+                            img,
+                            color,
+                            mask,
+                            strength,
+                            blur_kernel,
+                            morph_iterations,
+                            use_adaptive_strength,
+                            edge_softness,
+                            center_focus,
+                        )
 
                     filename = f"image_{i+1}_color_{j+1}.png"
                     results.append((filename, recolored))
@@ -303,7 +505,138 @@ def results_section(uploaded_files, colors, mask_mode, hsv_lower, hsv_upper):
             st.info("Все файлы сохранены в папку 'output/'")
 
 
-def main_content(colors, strength, mask_mode, hsv_lower, hsv_upper):
+def background_removal_section(uploaded_files):
+    """Секция удаления фона."""
+    st.subheader("Удаление фона")
+
+    if not uploaded_files:
+        st.info("Загрузите изображение для удаления фона")
+        return
+
+    # Выбор метода
+    method = st.radio(
+        "Метод удаления фона",
+        [
+            "HSV (зеленый/синий экран)",
+            "GrabCut (автоматический)",
+            "Авто по углам (для серых/шахматных фонов)",
+            "rembg (нейросеть, требуется установка)",
+        ],
+        index=0,
+    )
+
+    # Настройки для HSV
+    if method == "HSV (зеленый/синий экран)":
+        col1, col2 = st.columns(2)
+        with col1:
+            st.markdown("**Нижняя граница HSV**")
+            h_low = st.slider("H низ", 0, 180, 35, key="h_low_bg")
+            s_low = st.slider("S низ", 0, 255, 40, key="s_low_bg")
+            v_low = st.slider("V низ", 0, 255, 40, key="v_low_bg")
+        with col2:
+            st.markdown("**Верхняя граница HSV**")
+            h_high = st.slider("H верх", 0, 180, 85, key="h_high_bg")
+            s_high = st.slider("S верх", 0, 255, 255, key="s_high_bg")
+            v_high = st.slider("V верх", 0, 255, 255, key="v_high_bg")
+
+        invert = st.checkbox("Инвертировать маску (удалить все, кроме диапазона)", value=False)
+
+    # Настройки для rembg
+    if method == "rembg (нейросеть, требуется установка)":
+        alpha_matting = st.checkbox(
+            "Alpha matting (мягкие границы)",
+            value=True,
+            help="Использовать маттинг для плавных переходов"
+        )
+        if alpha_matting:
+            fg_threshold = st.slider(
+                "Порог переднего плана",
+                0, 255, 240,
+                help="Пиксели выше этого порога считаются передним планом"
+            )
+            bg_threshold = st.slider(
+                "Порог фона",
+                0, 255, 10,
+                help="Пиксели ниже этого порога считаются фоном"
+            )
+        else:
+            fg_threshold = 240
+            bg_threshold = 10
+
+    # Обработка первого изображения для предпросмотра
+    img = load_image(uploaded_files[0])
+    bgr = img[:, :, :3] if img.shape[2] == 4 else img
+
+    if st.button("Удалить фон", type="primary"):
+        with st.spinner("Обработка..."):
+            if method == "HSV (зеленый/синий экран)":
+                result = remove_background_hsv(
+                    bgr,
+                    hsv_lower=(h_low, s_low, v_low),
+                    hsv_upper=(h_high, s_high, v_high),
+                    invert=invert,
+                )
+            elif method == "GrabCut (автоматический)":
+                result = remove_background_grabcut(bgr)
+            elif method == "Авто по углам (для серых/шахматных фонов)":
+                result = remove_background_by_corners(bgr)
+            else:  # rembg
+                try:
+                    result = remove_background_rembg(
+                        bgr,
+                        alpha_matting=alpha_matting,
+                        alpha_matting_foreground_threshold=fg_threshold,
+                        alpha_matting_background_threshold=bg_threshold,
+                    )
+                except ImportError as e:
+                    st.error(str(e))
+                    st.info("Установите rembg: `pip install rembg`")
+                    return
+                except Exception as e:
+                    st.error(f"Ошибка: {e}")
+                    return
+
+            # Конвертация для отображения
+            result_rgb = bgr_to_rgb(result)
+
+            # Показываем результат
+            col1, col2 = st.columns(2)
+            with col1:
+                st.image(bgr_to_rgb(bgr), caption="Оригинал", use_column_width=True)
+            with col2:
+                st.image(result_rgb, caption="Результат (с прозрачностью)", use_column_width=True)
+
+            # Кнопка скачивания
+            buf = io.BytesIO()
+            # Конвертируем в PIL с альфа-каналом
+            if result.shape[2] == 4:
+                # RGBA
+                pil_img = Image.fromarray(result_rgb, "RGBA")
+            else:
+                pil_img = Image.fromarray(result_rgb, "RGB")
+            pil_img.save(buf, format="PNG")
+            st.download_button(
+                label="Скачать изображение с прозрачным фоном",
+                data=buf.getvalue(),
+                file_name="background_removed.png",
+                mime="image/png",
+            )
+
+
+def main_content(
+    colors,
+    strength,
+    mask_mode,
+    hsv_lower,
+    hsv_upper,
+    blur_kernel,
+    morph_iterations,
+    use_kmeans,
+    kmeans_clusters,
+    use_adaptive_strength,
+    edge_softness,
+    center_focus,
+):
     """Основной контент приложения."""
     st.header("Загрузка изображений")
 
@@ -313,22 +646,55 @@ def main_content(colors, strength, mask_mode, hsv_lower, hsv_upper):
         accept_multiple_files=True,
     )
 
-    if uploaded_files and colors:
-        st.success(f"Загружено {len(uploaded_files)} изображений, выбрано {len(colors)} цветов")
-
+    if uploaded_files:
         # Создаем вкладки
-        tab1, tab2 = st.tabs(["Предпросмотр", "Результаты"])
+        tab1, tab2, tab3 = st.tabs(["Перекраска", "Результаты", "Удаление фона"])
 
         with tab1:
-            preview_section(uploaded_files, colors, strength, mask_mode, hsv_lower, hsv_upper)
+            if colors:
+                preview_section(
+                    uploaded_files,
+                    colors,
+                    strength,
+                    mask_mode,
+                    hsv_lower,
+                    hsv_upper,
+                    blur_kernel,
+                    morph_iterations,
+                    use_kmeans,
+                    kmeans_clusters,
+                    use_adaptive_strength,
+                    edge_softness,
+                    center_focus,
+                )
+            else:
+                st.warning("Выберите хотя бы один цвет для перекраски в боковой панели")
 
         with tab2:
-            results_section(uploaded_files, colors, mask_mode, hsv_lower, hsv_upper)
+            if colors:
+                results_section(
+                    uploaded_files,
+                    colors,
+                    strength,
+                    mask_mode,
+                    hsv_lower,
+                    hsv_upper,
+                    blur_kernel,
+                    morph_iterations,
+                    use_kmeans,
+                    kmeans_clusters,
+                    use_adaptive_strength,
+                    edge_softness,
+                    center_focus,
+                )
+            else:
+                st.warning("Выберите хотя бы один цвет для перекраски в боковой панели")
 
-    elif not uploaded_files:
+        with tab3:
+            background_removal_section(uploaded_files)
+
+    else:
         st.info("Загрузите изображения для начала работы")
-    elif not colors:
-        st.warning("Выберите хотя бы один цвет для перекраски")
 
 
 def run():
@@ -348,10 +714,36 @@ def run():
     )
 
     # Сайдбар
-    colors, strength, mask_mode, hsv_lower, hsv_upper = create_sidebar()
+    (
+        colors,
+        strength,
+        mask_mode,
+        hsv_lower,
+        hsv_upper,
+        blur_kernel,
+        morph_iterations,
+        use_kmeans,
+        kmeans_clusters,
+        use_adaptive_strength,
+        edge_softness,
+        center_focus,
+    ) = create_sidebar()
 
     # Основной контент
-    main_content(colors, strength, mask_mode, hsv_lower, hsv_upper)
+    main_content(
+        colors,
+        strength,
+        mask_mode,
+        hsv_lower,
+        hsv_upper,
+        blur_kernel,
+        morph_iterations,
+        use_kmeans,
+        kmeans_clusters,
+        use_adaptive_strength,
+        edge_softness,
+        center_focus,
+    )
 
     # Информация о приложении
     with st.expander("ℹ️ О приложении"):
@@ -361,20 +753,25 @@ def run():
             - **OpenCV** и **NumPy** для обработки изображений
             - **LAB color blending** для естественной перекраски
             - **Streamlit** для веб-интерфейса
+            - **rembg** (опционально) для удаления фона нейросетью
 
             ### Особенности
             - Сохраняет альфа-канал и прозрачность
             - Сохраняет тени и блики через нормализацию яркости
             - Автоматическое определение ткани по HSV диапазону
-            - Мягкие границы через Gaussian Blur
+            - K-Means кластеризация для точного определения цвета
+            - Морфологическая обработка и размытие для чётких границ
+            - Адаптивная сила перекраски для плавных переходов
             - Поддержка нескольких изображений и цветов
 
             ### Алгоритм
-            1. Создание маски ткани по HSV диапазону
-            2. Конвертация в LAB цветовое пространство
-            3. Расчет коэффициента blending с учетом яркости и насыщенности
-            4. Изменение A/B каналов относительно целевого цвета
-            5. Сохранение L канала (яркости) неизменным
+            1. Создание маски ткани (автоматически или вручную по HSV диапазону)
+            2. K-Means кластеризация для определения доминирующего цвета (опционально)
+            3. Морфологическая обработка и размытие маски
+            4. Конвертация в LAB цветовое пространство
+            5. Расчет коэффициента blending с учетом яркости и насыщенности
+            6. Изменение A/B каналов относительно целевого цвета
+            7. Сохранение L канала (яркости) неизменным
             """
         )
 
@@ -392,8 +789,15 @@ img = cv2.imread("dress.png", cv2.IMREAD_UNCHANGED)
 # Целевой цвет (красный)
 target_color = hex_to_bgr("#FF0000")
 
-# Перекрашиваем
-result = recolor_image_lab(img, target_color)
+# Перекрашиваем с настройками
+result = recolor_image_lab(
+    img,
+    target_color,
+    blur_kernel=9,           # Размытие маски
+    morph_iterations=1,      # Морфология
+    use_adaptive_strength=True,  # Адаптивная сила
+    edge_softness=0.5,       # Мягкость краёв
+)
 
 # Сохраняем
 cv2.imwrite("result.png", result)

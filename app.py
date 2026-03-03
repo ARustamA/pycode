@@ -17,6 +17,7 @@ from recolor.core import (
     recolor_image_lab,
     recolor_image_lab_auto,
     process_multiple_images,
+    apply_adaptive_strength,
 )
 from recolor.utils import (
     hex_to_bgr,
@@ -25,6 +26,10 @@ from recolor.utils import (
     create_auto_mask,
     load_image,
     bgr_to_rgb,
+    remove_background_hsv,
+    remove_background_grabcut,
+    remove_background_by_corners,
+    remove_background_rembg,
 )
 from recolor.gui import run, create_sidebar, main_content, preview_section, results_section
 

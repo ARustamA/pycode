@@ -161,3 +161,9 @@ comparison_*.png
 # OS
 .DS_Store
 Thumbs.db
+
+# rembg / onnxruntime
+*.onnx
+.u2net/
+.u2netp/
+silueta.onnx

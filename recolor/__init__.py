@@ -14,6 +14,9 @@ from .utils import (
     create_auto_mask,
     load_image,
     bgr_to_rgb,
+    remove_background_hsv,
+    remove_background_grabcut,
+    remove_background_by_corners,
 )
 from .gui import run, create_sidebar, main_content, preview_section, results_section
 
@@ -28,6 +31,9 @@ __all__ = [
     "create_auto_mask",
     "load_image",
     "bgr_to_rgb",
+    "remove_background_hsv",
+    "remove_background_grabcut",
+    "remove_background_by_corners",
     "run",
     "create_sidebar",
     "main_content",
